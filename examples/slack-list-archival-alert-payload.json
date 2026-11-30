@@ -1,0 +1,13 @@
+{
+  "channel": "YOUR_SLACK_CHANNEL_NAME",
+  "text": ":broom: List Archival Queue Candidate: zzz_TEST_q1_csv_import_old (ZERO_MEMBERS, STALE_STATIC_IMPORT_GT_180D, NO_ACTIVE_WORKFLOW_OR_EMAIL_REFS)",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":broom: *HubSpot List Bloat Archival Queue Item*\n*List:* `zzz_TEST_q1_csv_import_old` (ID: `5012`)\n*Type / Members / Age:* `MANUAL` · `0` members · `215` days\n*Bloat Reasons:* `ZERO_MEMBERS, STALE_STATIC_IMPORT_GT_180D, NO_ACTIVE_WORKFLOW_OR_EMAIL_REFS`\n*Fingerprint:* `9d4c71a08e2f63b5`"
+      }
+    }
+  ]
+}

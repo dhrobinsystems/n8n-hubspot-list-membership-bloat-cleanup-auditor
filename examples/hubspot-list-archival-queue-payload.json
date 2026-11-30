@@ -1,0 +1,6 @@
+{
+  "properties": {
+    "name": "LIST_ARCHIVE_QUEUE_5012_9d4c71a08e2f63b5",
+    "description": "List: zzz_TEST_q1_csv_import_old (ID: 5012, Type: MANUAL, Members: 0, AgeDays: 215) | Reasons: ZERO_MEMBERS, STALE_STATIC_IMPORT_GT_180D, NO_ACTIVE_WORKFLOW_OR_EMAIL_REFS | AuditedAt: 2026-11-30T07:00:05.000Z"
+  }
+}
