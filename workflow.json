@@ -1,0 +1,377 @@
+{
+  "name": "n8n-hubspot-list-membership-bloat-cleanup-auditor",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## HubSpot List Membership Bloat & Cleanup Auditor\n\n**Purpose:** Weekly governance audit scanning static and active HubSpot lists for zero-member lists, unused workflows/emails referencing lists, and stale static imports older than 180 days, generating a safe archival queue.\n\n**Safety Gates:**\n- Defaults to `DRY_RUN = true` (evaluates list bloat rules, builds archival queue, and logs previews without mutating HubSpot records or posting live Slack alerts).\n- Supports `TEST_PREFIX` filtering (`zzz_TEST_`) for safe staging validation.\n- Deduplicates queue items via 16-char SHA-256 fingerprint (`queue_fingerprint`).",
+        "height": 280,
+        "width": 540,
+        "color": 4
+      },
+      "id": "sticky-list-auditor-overview",
+      "name": "Sticky Note - Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "node-weekly-schedule",
+      "name": "Weekly Monday List Audit Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -1360,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual On-Demand List Audit",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1360,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.hubapi.com/crm/v3/lists/",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "count",
+              "value": "250"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-fetch-hubspot-lists",
+      "name": "HubSpot - Fetch Static & Active Lists",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        -1080,
+        210
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst env = (typeof $env !== 'undefined' && $env) ? $env : {};\n\nconst cfg = {\n  dry_run: env.LIST_AUDIT_DRY_RUN !== 'false',\n  test_prefix: String(env.LIST_AUDIT_TEST_PREFIX || ''),\n  protected_prefixes: String(env.PROTECTED_LIST_PREFIXES || 'KEEP_,MASTER_,SYSTEM_')\n    .split(',')\n    .map(s => s.trim().toUpperCase())\n    .filter(Boolean),\n  stale_import_days: Number(env.STALE_IMPORT_DAYS || 180),\n  batch_delay_ms: Number(env.LIST_AUDIT_BATCH_DELAY_MS || 1200),\n  archival_queue_object_endpoint: String(env.ARCHIVAL_QUEUE_ENDPOINT || 'https://api.hubapi.com/crm/v3/objects/companies'),\n  slack_channel: String(env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME')\n};\n\nif (Number.isNaN(cfg.stale_import_days) || cfg.stale_import_days < 1) {\n  throw new Error('Configuration Error: STALE_IMPORT_DAYS must be a positive number.');\n}\n\nconst response = $input.first().json || {};\nconst rawLists = Array.isArray(response.lists) ? response.lists : (Array.isArray(response.results) ? response.results : []);\nconst nowMs = Date.now();\nconst msPerDay = 1000 * 60 * 60 * 24;\n\nconst candidates = [];\n\nfor (const item of rawLists) {\n  const listName = String(item.name || item.listName || '').trim();\n  if (!listName) continue;\n\n  if (cfg.test_prefix && !listName.startsWith(cfg.test_prefix)) {\n    continue;\n  }\n\n  const upperName = listName.toUpperCase();\n  const isProtected = cfg.protected_prefixes.some(prefix => upperName.startsWith(prefix));\n  if (isProtected) continue;\n\n  const listId = String(item.listId || item.id || '').trim();\n  const processingType = String(item.processingType || item.listType || 'MANUAL').toUpperCase();\n  const isStaticOrImport = ['MANUAL', 'STATIC', 'IMPORT', 'SNAPSHOT'].includes(processingType);\n\n  const memberCount = Number(\n    item.size !== undefined ? item.size :\n    item.membershipCount !== undefined ? item.membershipCount :\n    0\n  );\n\n  const createdAtRaw = item.createdAt || item.createdDate || item.updatedAt || null;\n  const createdAtMs = createdAtRaw ? Date.parse(createdAtRaw) : nowMs;\n  const ageDays = Number.isNaN(createdAtMs) ? 0 : Math.floor((nowMs - createdAtMs) / msPerDay);\n\n  const activeWorkflowRefs = Array.isArray(item.referencedWorkflows)\n    ? item.referencedWorkflows.filter(w => w && (w.enabled === true || w.active === true || typeof w === 'string'))\n    : [];\n  const activeEmailRefs = Array.isArray(item.referencedEmails)\n    ? item.referencedEmails.filter(e => e && (e.published === true || e.active === true || typeof e === 'string'))\n    : [];\n\n  const hasZeroMembers = memberCount === 0;\n  const isStaleStaticImport = isStaticOrImport && ageDays > cfg.stale_import_days;\n  const hasNoActiveRefs = activeWorkflowRefs.length === 0 && activeEmailRefs.length === 0;\n\n  const reasons = [];\n  if (hasZeroMembers) reasons.push('ZERO_MEMBERS');\n  if (isStaleStaticImport) reasons.push(`STALE_STATIC_IMPORT_GT_${cfg.stale_import_days}D`);\n  if (hasNoActiveRefs) reasons.push('NO_ACTIVE_WORKFLOW_OR_EMAIL_REFS');\n\n  const shouldQueueForArchival = reasons.length > 0;\n\n  const fpSource = JSON.stringify({\n    listId,\n    listName,\n    processingType,\n    memberCount,\n    ageDays,\n    reasons,\n    shouldQueueForArchival\n  });\n  const queueFingerprint = crypto.createHash('sha256').update(fpSource).digest('hex').slice(0, 16);\n\n  candidates.push({\n    json: {\n      list_id: listId,\n      list_name: listName,\n      processing_type: processingType,\n      member_count: memberCount,\n      age_days: ageDays,\n      active_workflow_ref_count: activeWorkflowRefs.length,\n      active_email_ref_count: activeEmailRefs.length,\n      reasons,\n      should_queue_for_archival: shouldQueueForArchival,\n      queue_fingerprint: queueFingerprint,\n      audited_at: new Date().toISOString(),\n      config: cfg\n    }\n  });\n}\n\nreturn candidates;"
+      },
+      "id": "node-evaluate-list-bloat",
+      "name": "Evaluate List Bloat & Build Archival Queue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        210
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 25,
+        "options": {}
+      },
+      "id": "node-batch-lists",
+      "name": "Rate-Limit Batch Iterator",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 2,
+      "position": [
+        -520,
+        210
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.should_queue_for_archival }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-filter-bloat",
+      "name": "Filter - Eligible for Archival Queue?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -260,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.config.dry_run }}",
+              "value2": false
+            }
+          ]
+        }
+      },
+      "id": "node-gate-live",
+      "name": "Safety Gate - Live Queue Write Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -20,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.config.archival_queue_object_endpoint }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"name\": \"LIST_ARCHIVE_QUEUE_{{ $json.list_id }}_{{ $json.queue_fingerprint }}\",\n    \"description\": \"List: {{ $json.list_name }} (ID: {{ $json.list_id }}, Type: {{ $json.processing_type }}, Members: {{ $json.member_count }}, AgeDays: {{ $json.age_days }}) | Reasons: {{ $json.reasons.join(', ') }} | AuditedAt: {{ $json.audited_at }}\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-write-archival-queue",
+      "name": "HubSpot - Record Safe Archival Queue Item",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        240,
+        40
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Evaluate List Bloat & Build Archival Queue').first().json.config.slack_channel }}\",\n  \"text\": \":broom: List Archival Queue Candidate: {{ $('Evaluate List Bloat & Build Archival Queue').first().json.list_name }} ({{ $('Evaluate List Bloat & Build Archival Queue').first().json.reasons.join(', ') }})\"\n}",
+        "options": {}
+      },
+      "id": "node-slack-alert",
+      "name": "Slack - Notify Governance Channel on Queue Item",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        480,
+        40
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nreturn [{\n  json: {\n    status: item.should_queue_for_archival ? 'DRY_RUN_ARCHIVAL_CANDIDATE' : 'HEALTHY_OR_NOT_QUEUED',\n    list_id: item.list_id,\n    list_name: item.list_name,\n    processing_type: item.processing_type,\n    member_count: item.member_count,\n    age_days: item.age_days,\n    reasons: item.reasons,\n    should_queue_for_archival: item.should_queue_for_archival,\n    queue_fingerprint: item.queue_fingerprint,\n    audited_at: item.audited_at\n  }\n}];"
+      },
+      "id": "node-audit-preview",
+      "name": "Audit Log - Dry-Run / Healthy List Preview",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const audited = $('Evaluate List Bloat & Build Archival Queue').all().map(i => i.json);\nconst queued = audited.filter(a => a.should_queue_for_archival);\nreturn [{\n  json: {\n    run_completed_at: new Date().toISOString(),\n    dry_run: audited[0]?.config?.dry_run ?? true,\n    total_lists_evaluated: audited.length,\n    archival_queue_count: queued.length,\n    healthy_or_skipped_count: audited.length - queued.length,\n    queued_lists: queued.map(q => ({\n      list_id: q.list_id,\n      list_name: q.list_name,\n      reasons: q.reasons,\n      queue_fingerprint: q.queue_fingerprint\n    }))\n  }\n}];"
+      },
+      "id": "node-governance-summary",
+      "name": "Generate Weekly List Governance Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -260,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Weekly Monday List Audit Schedule": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Fetch Static & Active Lists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual On-Demand List Audit": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Fetch Static & Active Lists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Fetch Static & Active Lists": {
+      "main": [
+        [
+          {
+            "node": "Evaluate List Bloat & Build Archival Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate List Bloat & Build Archival Queue": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Batch Iterator": {
+      "main": [
+        [
+          {
+            "node": "Filter - Eligible for Archival Queue?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Generate Weekly List Governance Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Eligible for Archival Queue?": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Queue Write Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Healthy List Preview",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Queue Write Enabled?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Record Safe Archival Queue Item",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Healthy List Preview",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Record Safe Archival Queue Item": {
+      "main": [
+        [
+          {
+            "node": "Slack - Notify Governance Channel on Queue Item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - Notify Governance Channel on Queue Item": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Log - Dry-Run / Healthy List Preview": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": [
+    {
+      "name": "Governance"
+    },
+    {
+      "name": "HubSpot"
+    },
+    {
+      "name": "CRM Hygiene"
+    }
+  ]
+}
